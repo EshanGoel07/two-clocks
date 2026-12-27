@@ -43,3 +43,12 @@ Decode passes on the public traces (tiny model, so rerun counts will differ on t
   engine: stress 20/20, 0 cache mismatches.
 - Decode pass for 8 users: plain batching 60 ms (not exact), exact inside
   the library 165 ms, exact lean version 138-146 ms.
+
+## Final run of commit 699a1ab, fresh T4
+
+- Burst TTFT: baseline 8313, optimized 4595, ablation 8333 ms
+- Pressure gap: baseline 450, optimized 252, ablation 331 ms
+- 100% exact, stress 12/12
+- An earlier run on another T4 gave 4370 ms and 217 ms: machine variation
+- measure_shift: 1512 plain-batched decodes, max score shift 0.047 in one
+  pass, 0.0625 including cache drift

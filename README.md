@@ -3,7 +3,7 @@
 An LLM inference engine for the IICPC Winter AI Hackathon 2026, Track 2 ("Drafts on Two Clocks").
 It serves Qwen2.5-1.5B (FP16) on one NVIDIA T4.
 
-**Status:** on a T4, both public traces are 100% exact. Burst p95 first-token wait fell from 8508 to 4370 ms, and Pressure p95 worst freeze from 425 to 217 ms. Details are in `notes.md`.
+**Status:** on a T4, both public traces are 100% exact. Burst p95 first-token wait fell from 8313 to 4595 ms, and Pressure p95 worst freeze from 450 to 252 ms (medians of three runs, from `results/practice.json`). Timings vary between Colab machines. Details are in `notes.md`.
 
 ## How the engine works
 
@@ -18,7 +18,7 @@ Each step of `twoclocks/engine.py`:
 
 **Why it is still fast.** It spends less Python time per layer than the library, and queues GPU work without waiting between requests.
 
-**Ablation.** `mechanism_on=False` runs one decode pass per request and waits for each answer before starting the next. It uses the same lean pass, so it is also a little faster than the baseline.
+**Ablation.** `mechanism_on=False` runs one decode pass per request and waits for each answer before starting the next. It uses the same lean pass, so any gain it shows over the baseline comes from that pass, not from sharing.
 
 ## Reproduce `results/practice.json`
 
