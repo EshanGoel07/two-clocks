@@ -1,64 +1,89 @@
 # Two Clocks
 
 An LLM inference engine for the IICPC Winter AI Hackathon 2026, Track 2 ("Drafts on Two Clocks").
-It serves Qwen2.5-1.5B (FP16) on one NVIDIA T4.
+It serves Qwen2.5-1.5B (FP16) on one NVIDIA T4, for up to 8 active requests.
 
-**Status:** on a T4, both public traces are 100% exact. Burst p95 first-token wait fell from 8313 to 4595 ms, and Pressure p95 worst freeze from 450 to 252 ms (medians of three runs, from `results/practice.json`). Timings vary between Colab machines. Details are in `notes.md`.
+**In one line:** all writers share one decode pass, and every score and KV cache entry stays bit-identical to running each request alone.
 
-## How the engine works
+## Results
 
-Each step of `twoclocks/engine.py`:
+| Trace | Variant | Exact | First token p95 | Worst gap p95 | Makespan |
+| --- | --- | --- | --- | --- | --- |
+| Burst | baseline | 100% | 8082 ms | - | 11565 ms |
+| Burst | **optimized** | 100% | **5030 ms** | - | **7067 ms** |
+| Burst | ablation | 100% | 7194 ms | - | 10979 ms |
+| Pressure | baseline | 100% | 12308 ms | 383 ms | 13704 ms |
+| Pressure | **optimized** | 100% | **6990 ms** | **221 ms** | **8250 ms** |
+| Pressure | ablation | 100% | 11824 ms | 408 ms | 13174 ms |
 
-1. Admit waiting requests in arrival order, up to 8 active.
-2. Decode one token for every request already writing, in one shared pass.
-3. Queue one 128-token prompt chunk for the oldest request still reading, while the GPU is still busy with the decode.
-4. Collect the new tokens and emit them.
+Medians of three runs, from [`results/practice.json`](results/practice.json). Print this table without a GPU: `python benchmark/show_results.py`. Timings vary between Colab machines.
 
-**Why it stays exact.** Plain batching rounds FP16 numbers slightly differently, and the KV cache keeps those shifts. So `twoclocks/exact_pass.py` runs the sensitive operations (linear layers, attention, the mean inside RMSNorm) one row at a time, and shares only the rest. The final scoring layer is shared too; a row whose best two scores are closer than `HEAD_MARGIN` gets that layer redone alone.
+## Run it
 
-**Why it is still fast.** It spends less Python time per layer than the library, and queues GPU work without waiting between requests.
-
-**Ablation.** `mechanism_on=False` runs one decode pass per request and waits for each answer before starting the next. It uses the same lean pass, so any gain it shows over the baseline comes from that pass, not from sharing.
-
-## Reproduce `results/practice.json`
-
-On a Colab T4 (see `colab.ipynb`), run the setup once per runtime:
+On a Colab T4 (or open [`colab.ipynb`](colab.ipynb)), install the pinned versions once per runtime:
 
     python benchmark/setup_t4.py
 
-Then this one command:
+Then **one command reproduces `results/practice.json`**:
 
     python benchmark/run_practice.py
 
-## Develop on a laptop (no GPU)
+| Also useful | What it does |
+| --- | --- |
+| `python benchmark/verify_exact.py` | Compares scores and KV caches with the reference, bit by bit |
+| `python benchmark/run_stress.py --count 12` | Checks tokens on random traces inside the official limits |
+
+## How one step works
+
+```mermaid
+flowchart LR
+    A[Admit in arrival order<br/>up to 8 active] --> B[Queue one shared decode<br/>1 token per writer]
+    B --> C[Queue one 128-token chunk<br/>for the oldest reader]
+    C --> D[Collect tokens<br/>and emit]
+    D --> A
+```
+
+The chunk is queued while the GPU is still busy with the decode, so the GPU does not wait for Python.
+
+**Why it stays exact.** On a T4, linear layers, attention and the mean inside RMSNorm round FP16 numbers differently when rows are batched. The shift is tiny, but the KV cache keeps it, and later it can flip a tied token. So those three run one row at a time, and only the rest is shared. The final scoring layer is shared too, because it never touches the cache. A row whose best two scores are closer than `HEAD_MARGIN` gets that layer redone alone.
+
+**Why it is faster.** The GPU work of all writers is queued in one go, with little Python per layer and no waiting between requests. The ablation shows that this sharing, not the leaner code alone, is what reliably helps.
+
+**Cache ownership.** Each request owns one `Notes` object, sized for its prompt and output. It is dropped when the request finishes. Nothing is shared between requests or replays.
+
+**Ablation.** `mechanism_on=False` runs one decode pass per request and waits for each answer. Everything else is the same, including the lean pass.
+
+**Limit.** The large weights are still read once per writer, so decode time grows with the number of writers.
+
+The path to this design, including the version that was rejected, is in [`docs/experiments.md`](docs/experiments.md).
+
+## Code tour
+
+Read in this order:
+
+| File | Role |
+| --- | --- |
+| `submission.py` | What the judge imports: `make_engine` |
+| `twoclocks/engine.py` | The step loop and its ablation |
+| `twoclocks/exact_pass.py` | The shared, bit-exact forward pass and the KV cache |
+| `twoclocks/baseline.py`, `model_ops.py` | The reference engine and its one-request forward pass |
+
+| Folder | Role |
+| --- | --- |
+| `harness/` | Practice driver, oracle, scoring and random traces |
+| `benchmark/` | The commands above |
+| `experiments/` | The rejected plain batching, and how far it shifts the scores |
+| `tests/` | Laptop checks, including engines broken on purpose |
+| `docs/kit/` | The organizers' problem statement and scoring rules |
+
+## Test on a laptop (no GPU)
 
     python3 -m venv .venv && source .venv/bin/activate
     pip install torch transformers==5.15.1 pytest
     python -m pytest -q
-    python benchmark/run_practice.py --tiny
-    python benchmark/run_stress.py --tiny --variant baseline
 
-`--tiny` uses a small random model with the same architecture. It finds logic bugs. Its timings mean nothing, and it cannot show FP16 rounding problems.
-
-## Where things are
-
-| Path | Role |
-| --- | --- |
-| `submission.py` | What the judge imports |
-| `twoclocks/engine.py` | The optimized engine: the step loop and its ablation |
-| `twoclocks/exact_pass.py` | The shared decode pass that keeps every row exact |
-| `twoclocks/baseline.py` | The reference engine, from the problem statement |
-| `twoclocks/model_ops.py` | One forward pass, and greedy choice with lowest-ID ties |
-| `harness/replay.py` | Practice driver: sends requests, timestamps tokens |
-| `harness/oracle.py` | Correct tokens, one request at a time |
-| `harness/metrics.py` | p95, makespan, estimated points |
-| `harness/traces.py` | Random traces inside the official limits |
-| `benchmark/plain_batch.py` | The rejected plain batched pass. Not used by the engine |
-| `benchmark/measure_shift.py` | Measures how far plain batching moves the scores |
-| `tests/test_engine.py` | Engine checks, including deliberately broken passes |
-| `notes.md` | Test log, T4 results and problems |
-| `docs/kit/` | Organizers' problem statement and scoring rules |
+The benchmark scripts also accept `--tiny`: a small random model with the same architecture. It finds logic bugs. Its timings mean nothing, and it cannot show FP16 rounding problems.
 
 ## Credits
 
-`benchmark/prepare_inputs.py`, `benchmark/setup_t4.py`, `benchmark/requirements*.txt`, `public-workloads.json`, `adapter-canary.json` and `docs/kit/` come from the organizers' participant kit. Libraries: PyTorch, Hugging Face Transformers. The engine code, baseline, harness and tests were written with AI assistance (Claude).
+`benchmark/prepare_inputs.py`, `benchmark/setup_t4.py`, `benchmark/requirements*.txt`, `public-workloads.json`, `adapter-canary.json` and `docs/kit/` come from the organizers' participant kit. Libraries: PyTorch, Hugging Face Transformers.

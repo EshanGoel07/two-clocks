@@ -1,3 +1,4 @@
+"""Checks for the practice driver, oracle, scoring and baseline."""
 import json
 from pathlib import Path
 

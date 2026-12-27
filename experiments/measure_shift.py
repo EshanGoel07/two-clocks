@@ -1,11 +1,11 @@
-"""How far does PLAIN batching move the scores? This is why the engine does not use it.
+"""How far does plain batching move the scores? This is why it was rejected.
 
-    python benchmark/measure_shift.py                 Colab T4, saves results/shift.json
-    python benchmark/measure_shift.py --tokens 64     more samples
-    python benchmark/measure_shift.py --tiny          laptop logic check only
+    python experiments/measure_shift.py                 Colab T4, saves results/shift.json
+    python experiments/measure_shift.py --tokens 64     more samples
+    python experiments/measure_shift.py --tiny          laptop logic check only
 
 Every decode is run three ways with the same input token:
-  batched  the plain batched pass in benchmark/plain_batch.py (not the engine's)
+  batched  the plain batched pass in experiments/plain_batch.py (not the engine's)
   alone    one request, from the same cache as the batched pass: effect of ONE pass
   oracle   one request, from a cache that never saw batching: also includes the
            small errors that batched key/values leave behind in the cache
@@ -21,8 +21,8 @@ sys.path.insert(0, str(ROOT))
 
 import torch
 
-from benchmark.plain_batch import TIE_MARGIN, forward_batch, save_new_column, top_two_gaps
 from benchmark.run_practice import load_inputs
+from experiments.plain_batch import TIE_MARGIN, forward_batch, save_new_column, top_two_gaps
 from harness.models import load_target, load_tiny
 from twoclocks.model_ops import CHUNK, forward_one, new_cache, pick_tokens
 

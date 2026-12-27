@@ -1,147 +1,229 @@
 """Decode several requests per step with scores BIT-IDENTICAL to running each alone.
 
-Why a normal batched pass is not enough: on the T4, three FP16 operations round
-differently when several rows go in together (linear layers, attention, and the
-mean inside RMSNorm). The shift is tiny, but it is saved in the KV cache and can
-flip a token when two scores tie. So here those three run one row at a time and
-only the operations that are safe to share run on all rows at once.
+Why an ordinary batched pass is not enough: on the T4, three FP16 operations round
+differently when several rows go in together:
 
-It is still fast because the usual one-request pass spends most of its time in
-Python, not on the GPU. This version has less Python per layer, and it queues all
-the GPU work without waiting between requests.
+    1. linear layers      2. attention      3. the mean inside RMSNorm
+
+The shift is tiny, but it is saved in the KV cache and can flip a later token when
+two scores tie. So those three run one row at a time here, and only operations that
+are safe to share run on all rows at once.
+
+Two things keep it fast. There is much less Python per layer than in the library's
+forward pass, and GPU work is queued without waiting between requests.
+
+Shape names used below: rows = requests in this pass, q = new tokens per request.
 """
+from typing import NamedTuple
+
 import torch
 import torch.nn.functional as F
 
-# lm_head on all rows together moves a score by at most ~0.016 (measured on the T4).
-# Rows whose best two scores are closer than this get the head recomputed alone.
+# Running lm_head on all rows together moves a score by at most ~0.016 (measured on
+# the T4). A row whose best two scores are closer than this gets the head redone alone.
 HEAD_MARGIN = 0.0625
+
+MAX_POSITIONS = 1024    # the longest legal request is 768 prompt + 64 output tokens
+
+
+class LayerWeights(NamedTuple):
+    """The weights of one transformer layer, in the order they are used."""
+    attention_norm: torch.Tensor
+    query: torch.Tensor
+    query_bias: torch.Tensor
+    key: torch.Tensor
+    key_bias: torch.Tensor
+    value: torch.Tensor
+    value_bias: torch.Tensor
+    attention_out: torch.Tensor
+    mlp_norm: torch.Tensor
+    mlp_gate: torch.Tensor
+    mlp_up: torch.Tensor
+    mlp_down: torch.Tensor
+
+    @classmethod
+    def of(cls, layer):
+        attention, mlp = layer.self_attn, layer.mlp
+        return cls(layer.input_layernorm.weight,
+                   attention.q_proj.weight, attention.q_proj.bias,
+                   attention.k_proj.weight, attention.k_proj.bias,
+                   attention.v_proj.weight, attention.v_proj.bias,
+                   attention.o_proj.weight,
+                   layer.post_attention_layernorm.weight,
+                   mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight)
 
 
 class Notes:
-    """One request's KV cache, allocated once at its final size."""
+    """One request's KV cache, allocated once at its final size.
 
-    def __init__(self, model, max_len):
-        c, w = model.config, model.lm_head.weight
-        shape = (1, c.num_key_value_heads, max_len, c.hidden_size // c.num_attention_heads)
-        self.k = [torch.empty(shape, dtype=w.dtype, device=w.device) for _ in model.model.layers]
-        self.v = [torch.empty(shape, dtype=w.dtype, device=w.device) for _ in model.model.layers]
-        self.n = 0              # how many tokens are stored
+    Owned by one request and dropped with it. Nothing is shared between requests.
+    """
+
+    def __init__(self, model, max_tokens):
+        config, weight = model.config, model.lm_head.weight
+        shape = (1, config.num_key_value_heads, max_tokens,
+                 config.hidden_size // config.num_attention_heads)
+        self.keys = [torch.empty(shape, dtype=weight.dtype, device=weight.device)
+                     for _ in model.model.layers]
+        self.values = [torch.empty_like(k) for k in self.keys]
+        self.length = 0         # tokens stored so far
+
+    def write(self, layer, start, end, key, value):
+        """Store new entries. Returns this layer's keys and values up to `end`."""
+        self.keys[layer][:, :, start:end] = key
+        self.values[layer][:, :, start:end] = value
+        return self.keys[layer][:, :, :end], self.values[layer][:, :, :end]
+
+
+class Ticket(NamedTuple):
+    """Tokens that the GPU is still choosing. Redeem with ExactPass.read_pick()."""
+    hidden: torch.Tensor
+    answer: torch.Tensor        # row 0: token IDs, row 1: gap between the best two scores
+    ready: object               # CUDA event, or None on a CPU
 
 
 class ExactPass:
     def __init__(self, model):
-        c = model.config
-        self.model, self.device = model, model.lm_head.weight.device
-        self.heads, self.kv_heads = c.num_attention_heads, c.num_key_value_heads
-        self.head_dim = c.hidden_size // c.num_attention_heads
-        self.scale = self.head_dim ** -0.5
-        self.eps = c.rms_norm_eps
-        self.embed = model.model.embed_tokens.weight
-        self.head = model.lm_head.weight
+        config = model.config
+        self.model = model
+        self.device = model.lm_head.weight.device
+        self.head_dim = config.hidden_size // config.num_attention_heads
+        self.kv_repeat = config.num_attention_heads // config.num_key_value_heads
+        self.attention_scale = self.head_dim ** -0.5
+        self.norm_eps = config.rms_norm_eps
+        self.embedding = model.model.embed_tokens.weight
+        self.layers = [LayerWeights.of(layer) for layer in model.model.layers]
         self.final_norm = model.model.norm.weight
-        self.layers = [(l.input_layernorm.weight, l.self_attn.q_proj.weight, l.self_attn.q_proj.bias,
-                        l.self_attn.k_proj.weight, l.self_attn.k_proj.bias,
-                        l.self_attn.v_proj.weight, l.self_attn.v_proj.bias, l.self_attn.o_proj.weight,
-                        l.post_attention_layernorm.weight, l.mlp.gate_proj.weight,
-                        l.mlp.up_proj.weight, l.mlp.down_proj.weight) for l in model.model.layers]
-        # Rotary tables for every position we can meet (768 prompt + 64 output).
+        self.head = model.lm_head.weight
         with torch.inference_mode():
-            pos = torch.arange(1024, device=self.device)[None]
-            cos, sin = model.model.rotary_emb(self.embed[:1][None], pos)
+            positions = torch.arange(MAX_POSITIONS, device=self.device)[None]
+            cos, sin = model.model.rotary_emb(self.embedding[:1][None], positions)
         self.cos, self.sin = cos[0], sin[0]
 
-    def _norm(self, x, weight):
-        y = x.to(torch.float32)
-        p = y.pow(2)
-        if x.shape[0] == 1:
-            mean = p.mean(-1, keepdim=True)
-        else:                   # the mean must see one row at a time
-            mean = torch.cat([r.mean(-1, keepdim=True) for r in p.split(1)])
-        return weight * (y * torch.rsqrt(mean + self.eps)).to(x.dtype)
-
-    def _rotate(self, x, cos, sin):
-        a, b = x.chunk(2, dim=-1)
-        return x * cos + torch.cat((-b, a), dim=-1) * sin
+    # ---- the forward pass ----
 
     @torch.inference_mode()
     def run(self, tokens, notes):
-        """tokens: one list per request, all the same length. Returns hidden states
-        [rows, 1, width] of each row's last token. Only queues GPU work."""
-        rows, q = len(tokens), len(tokens[0])
+        """Read `tokens` (one list per request, equal lengths) and extend `notes`.
+
+        Decode: many requests, one token each. Prefill: one request, one chunk.
+        Returns the hidden state of each row's last token, [rows, 1, width].
+        This only queues GPU work; it does not wait for it.
+        """
+        q = len(tokens[0])
+        if q > 1 and len(tokens) > 1:
+            raise ValueError("prompt chunks are read one request at a time")
+        starts = [n.length for n in notes]
+        rotary = self._rotary(starts, q)
+        mask = self._chunk_mask(starts[0], q)
+
         ids = torch.tensor(tokens).to(self.device, non_blocking=True)
-        starts = [n.n for n in notes]
-        if q == 1:
-            at = torch.tensor(starts).to(self.device, non_blocking=True)
-            cos, sin = self.cos[at][:, None, None], self.sin[at][:, None, None]
-        else:
-            assert rows == 1    # prompts are read one request at a time
-            cos, sin = (t[starts[0]:starts[0] + q][None, None] for t in (self.cos, self.sin))
-        x = F.embedding(ids, self.embed)
-        mask = None
-        if q > 1 and starts[0]:
-            total = starts[0] + q
-            mask = torch.ones(q, total, dtype=torch.bool, device=self.device).tril(starts[0])[None, None]
-        lin, sdpa = F.linear, F.scaled_dot_product_attention
-        shape = (rows, q, -1, self.head_dim)
-
-        def each(rows_in, w, b=None):
-            out = [lin(r, w, b) for r in rows_in]
-            return out[0] if rows == 1 else torch.cat(out)
-
-        for i, (n1, qw, qb, kw, kb, vw, vb, ow, n2, gw, uw, dw) in enumerate(self.layers):
-            h = self._norm(x, n1).split(1)
-            qs = self._rotate(each(h, qw, qb).view(shape).transpose(1, 2), cos, sin).split(1)
-            ks = self._rotate(each(h, kw, kb).view(shape).transpose(1, 2), cos, sin).split(1)
-            vs = [lin(r, vw, vb).view(1, q, -1, self.head_dim).transpose(1, 2) for r in h]
-            outs = []
-            for r, note in enumerate(notes):
-                s, e = starts[r], starts[r] + q
-                note.k[i][:, :, s:e] = ks[r]
-                note.v[i][:, :, s:e] = vs[r]
-                k, v = note.k[i][:, :, :e], note.v[i][:, :, :e]
-                if mask is None:
-                    a = sdpa(qs[r], k, v, is_causal=q > 1, scale=self.scale, enable_gqa=True)
-                else:           # same path the reference takes for later prompt chunks
-                    g = self.heads // self.kv_heads
-                    a = sdpa(qs[r], k.repeat_interleave(g, 1), v.repeat_interleave(g, 1),
-                             attn_mask=mask, scale=self.scale)
-                outs.append(lin(a.transpose(1, 2).reshape(1, q, -1), ow))
-            x = x + (outs[0] if rows == 1 else torch.cat(outs))
-            outs = [lin(F.silu(lin(r, gw)) * lin(r, uw), dw) for r in self._norm(x, n2).split(1)]
-            x = x + (outs[0] if rows == 1 else torch.cat(outs))
-        for note in notes:
-            note.n += q
+        x = F.embedding(ids, self.embedding)
+        for i, layer in enumerate(self.layers):
+            x = x + self._attention(i, layer, self._norm(x, layer.attention_norm),
+                                    notes, starts, rotary, mask)
+            x = x + self._mlp(layer, self._norm(x, layer.mlp_norm))
+        for n in notes:
+            n.length += q
         return self._norm(x, self.final_norm)[:, -1:]
+
+    def _attention(self, i, layer, x, notes, starts, rotary, mask):
+        rows, q = x.shape[:2]
+        per_row = x.split(1)
+
+        def heads(t):           # [rows, q, width] -> [rows, heads, q, head_dim]
+            return t.view(t.shape[0], q, -1, self.head_dim).transpose(1, 2)
+
+        query = join([F.linear(r, layer.query, layer.query_bias) for r in per_row])
+        key = join([F.linear(r, layer.key, layer.key_bias) for r in per_row])
+        queries = rotate(heads(query), *rotary).split(1)        # rotation is safe to share
+        keys = rotate(heads(key), *rotary).split(1)
+
+        out = []
+        for row in range(rows):
+            value = heads(F.linear(per_row[row], layer.value, layer.value_bias))
+            k, v = notes[row].write(i, starts[row], starts[row] + q, keys[row], value)
+            seen = self._look_back(queries[row], k, v, mask)
+            out.append(F.linear(seen.transpose(1, 2).reshape(1, q, -1), layer.attention_out))
+        return join(out)
+
+    def _look_back(self, query, keys, values, mask):
+        """Attention for one request, using the same GPU routine as the reference."""
+        if mask is None:
+            return F.scaled_dot_product_attention(
+                query, keys, values, is_causal=query.shape[2] > 1,
+                scale=self.attention_scale, enable_gqa=True)
+        return F.scaled_dot_product_attention(
+            query, keys.repeat_interleave(self.kv_repeat, 1),
+            values.repeat_interleave(self.kv_repeat, 1),
+            attn_mask=mask, scale=self.attention_scale)
+
+    def _mlp(self, layer, x):
+        return join([F.linear(F.silu(F.linear(r, layer.mlp_gate)) * F.linear(r, layer.mlp_up),
+                              layer.mlp_down) for r in x.split(1)])
+
+    def _norm(self, x, weight):
+        """RMSNorm. Only the mean is sensitive to batching."""
+        full = x.to(torch.float32)
+        mean = join([r.mean(-1, keepdim=True) for r in full.pow(2).split(1)])
+        return weight * (full * torch.rsqrt(mean + self.norm_eps)).to(x.dtype)
+
+    def _rotary(self, starts, q):
+        """Position tables, shaped to multiply [rows, heads, q, head_dim]."""
+        if q == 1:              # every row sits at its own position
+            at = torch.tensor(starts).to(self.device, non_blocking=True)
+            return self.cos[at][:, None, None], self.sin[at][:, None, None]
+        here = slice(starts[0], starts[0] + q)
+        return self.cos[here][None, None], self.sin[here][None, None]
+
+    def _chunk_mask(self, start, q):
+        """Later prompt chunks need an explicit mask, exactly like the reference."""
+        if q == 1 or start == 0:
+            return None
+        mask = torch.ones(q, start + q, dtype=torch.bool, device=self.device)
+        return mask.tril(start)[None, None]
+
+    # ---- choosing tokens ----
 
     @torch.inference_mode()
     def queue_pick(self, hidden):
-        """Start choosing tokens; read them later with read_pick()."""
+        """Start choosing one token per row (ties: lowest ID). Does not wait."""
         logits = F.linear(hidden, self.head)[:, 0]
-        top = logits.topk(2, dim=-1).values.float()
-        # ties: the lowest token ID wins
+        best_two = logits.topk(2, dim=-1).values
         ids = torch.arange(logits.shape[-1], device=self.device)
-        token = torch.where(logits == top[:, :1].to(logits.dtype), ids, logits.shape[-1]).amin(-1)
-        packed = torch.stack((token.double(), (top[:, 0] - top[:, 1]).double()))
+        token = torch.where(logits == best_two[:, :1], ids, logits.shape[-1]).amin(-1)
+        gap = best_two[:, 0].double() - best_two[:, 1].double()
+        answer = torch.stack((token.double(), gap))
         if self.device.type != "cuda":
-            return hidden, packed, None
-        host = torch.empty(packed.shape, dtype=packed.dtype, pin_memory=True)
-        host.copy_(packed, non_blocking=True)
-        done = torch.cuda.Event()
-        done.record()
-        return hidden, host, done
+            return Ticket(hidden, answer, None)
+        on_cpu = torch.empty(answer.shape, dtype=answer.dtype, pin_memory=True)
+        on_cpu.copy_(answer, non_blocking=True)
+        ready = torch.cuda.Event()
+        ready.record()
+        return Ticket(hidden, on_cpu, ready)
 
     @torch.inference_mode()
     def read_pick(self, ticket):
         """Wait for the tokens. Returns (tokens, how many heads were redone alone)."""
-        hidden, packed, done = ticket
-        if done is not None:
-            done.synchronize()
-        tokens, gaps = packed.tolist()
-        tokens, redone = [int(t) for t in tokens], 0
-        if len(tokens) > 1:
-            for r, gap in enumerate(gaps):
-                if gap < HEAD_MARGIN:
-                    tokens[r] = self.read_pick(self.queue_pick(hidden[r:r + 1]))[0][0]
-                    redone += 1
-        return tokens, redone
+        if ticket.ready is not None:
+            ticket.ready.synchronize()
+        tokens, gaps = ticket.answer.tolist()
+        tokens = [int(t) for t in tokens]
+        too_close = [r for r, gap in enumerate(gaps) if gap < HEAD_MARGIN]
+        if len(tokens) == 1 or not too_close:
+            return tokens, 0
+        for row in too_close:   # hidden states are exact, so only the head is redone
+            alone = self.queue_pick(ticket.hidden[row:row + 1])
+            tokens[row] = self.read_pick(alone)[0][0]
+        return tokens, len(too_close)
+
+
+def join(rows):
+    """Stack one-row results back into a batch."""
+    return rows[0] if len(rows) == 1 else torch.cat(rows)
+
+
+def rotate(x, cos, sin):
+    """Rotary position embedding."""
+    left, right = x.chunk(2, dim=-1)
+    return x * cos + torch.cat((-right, left), dim=-1) * sin

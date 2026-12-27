@@ -1,6 +1,6 @@
 """The ordinary batched pass this project started with. NOT used by the engine.
 
-Kept only so benchmark/measure_shift.py can reproduce why it was rejected: on the
+Kept only so experiments/measure_shift.py can reproduce why it was rejected: on the
 T4 it shifts FP16 scores slightly and leaves those shifts in the KV cache.
 """
 import torch

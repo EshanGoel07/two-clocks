@@ -102,10 +102,10 @@ def test_batched_scores_and_cache_equal_the_reference(ctx):
                       for t, c in zip([7, 8, 9, 10], caches)])
     assert torch.allclose(ours, solo, atol=1e-4)
     for note, cache in zip(notes, caches):
-        assert note.n == cache.get_seq_length()
+        assert note.length == cache.get_seq_length()
         for i, layer in enumerate(cache.layers):
-            assert torch.allclose(note.k[i][:, :, :note.n], layer.keys, atol=1e-4)
-            assert torch.allclose(note.v[i][:, :, :note.n], layer.values, atol=1e-4)
+            assert torch.allclose(note.keys[i][:, :, :note.length], layer.keys, atol=1e-4)
+            assert torch.allclose(note.values[i][:, :, :note.length], layer.values, atol=1e-4)
 
 
 def test_near_tie_recomputes_the_head_alone(ctx, monkeypatch):
@@ -134,9 +134,9 @@ def test_a_broken_pass_is_caught(ctx, monkeypatch, bug):
                 self = copy(self)
                 self.cos, self.sin = self.cos.roll(-1, 0), self.sin.roll(-1, 0)
             else:
-                shortest = min(n.n for n in notes)
+                shortest = min(n.length for n in notes)
                 for n in notes:
-                    n.n = shortest
+                    n.length = shortest
         return good(self, tokens, notes)
 
     trace = make_trace(MIXED)
