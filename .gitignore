@@ -4,3 +4,4 @@ __pycache__/
 .DS_Store
 public-inputs.json
 results/partial.json
+results/shift_tiny.json
