@@ -22,7 +22,12 @@ sys.path.insert(0, str(ROOT))
 import torch
 
 from benchmark.run_practice import load_inputs
-from experiments.plain_batch import TIE_MARGIN, forward_batch, save_new_column, top_two_gaps
+from experiments.plain_batch import (
+    TIE_MARGIN,
+    forward_batch,
+    save_new_column,
+    top_two_gaps,
+)
 from harness.models import load_target, load_tiny
 from twoclocks.model_ops import CHUNK, forward_one, new_cache, pick_tokens
 

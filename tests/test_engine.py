@@ -144,3 +144,50 @@ def test_a_broken_pass_is_caught(ctx, monkeypatch, bug):
     monkeypatch.setattr(ExactPass, "run", broken)
     got = replay(make_engine(ctx, "optimized"), trace)["token_ids"]
     assert sum(got[rid] != want[rid] for rid in want) >= 2
+
+
+def shared_start_trace():
+    """Same prompt twice, a longer one, a near match, and one cut at a chunk edge."""
+    rng = random.Random(5)
+    base = [rng.randrange(512) for _ in range(400)]
+    near = base[:200] + [(base[200] + 1) % 512] + base[201:]
+    prompts = [base[:300], base[:300], base, near, base[:128], base[:256], base[:255], near]
+    return [{"request_id": f"p{i}", "arrival_ms": 0, "output_tokens": 6 + i, "prompt_ids": p}
+            for i, p in enumerate(prompts)]
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_reused_prompts_stay_exact(ctx, variant):
+    trace = shared_start_trace()
+    engine = make_engine(ctx, variant)
+    assert replay(engine, trace)["token_ids"] == oracle(ctx, trace)
+    chunks = sum(-(-len(r["prompt_ids"]) // 128) for r in trace)
+    assert engine.passes["reused"] + engine.passes["prefill"] == chunks
+    # Newly read, by hand: p0 all 3; p2 its last 2; p3 the 3 from its changed token on;
+    # p6 its short last chunk. p1, p4, p5 and p7 are copied completely.
+    assert engine.passes["prefill"] == 9
+
+
+def test_reuse_from_a_wrong_match_is_caught(ctx, monkeypatch):
+    """Match only on the newest chunk, ignoring what came before: must fail."""
+    from twoclocks.prompt_library import PromptLibrary, ReadChunk
+
+    def add(self, prompt, end, owner, hidden):
+        self.chunks[tuple(prompt[(end - 1) // 128 * 128:end])] = ReadChunk(owner, hidden)
+
+    class LastChunkOnly(dict):
+        def get(self, key, default=None):
+            return dict.get(self, key[(len(key) - 1) // 128 * 128:], default)
+
+    monkeypatch.setattr(PromptLibrary, "add", add)
+    monkeypatch.setattr(PromptLibrary, "__init__", lambda self: setattr(self, "chunks", LastChunkOnly()))
+    trace = shared_start_trace()
+    assert replay(make_engine(ctx, "optimized"), trace)["token_ids"] != oracle(ctx, trace)
+
+
+def test_reuse_does_not_cross_replays(ctx):
+    trace = shared_start_trace()
+    first, second = make_engine(ctx, "optimized"), make_engine(ctx, "optimized")
+    replay(first, trace)
+    replay(second, trace)
+    assert first.passes == second.passes

@@ -56,7 +56,8 @@ class LayerWeights(NamedTuple):
 class Notes:
     """One request's KV cache, allocated once at its final size.
 
-    Owned by one request and dropped with it. Nothing is shared between requests.
+    Only its own request writes to it. Written positions never change, so other
+    requests may copy from them.
     """
 
     def __init__(self, model, max_tokens):
@@ -73,6 +74,14 @@ class Notes:
         self.keys[layer][:, :, start:end] = key
         self.values[layer][:, :, start:end] = value
         return self.keys[layer][:, :, :end], self.values[layer][:, :, :end]
+
+    @torch.inference_mode()
+    def copy_from(self, other, end):
+        """Take over another request's entries, from our current length up to `end`."""
+        new = slice(self.length, end)
+        for mine, theirs in zip(self.keys + self.values, other.keys + other.values):
+            mine[:, :, new] = theirs[:, :, new]
+        self.length = end
 
 
 class Ticket(NamedTuple):

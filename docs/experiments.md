@@ -60,11 +60,11 @@ One decode pass for 8 requests:
 reads the large ones again for each row, so decode time still grows with the number of
 writers. That is the main limit of this design.
 
-## 5. Final runs
+## 5. Runs before prompt reuse
 
 Same engine logic, two fresh Colab runtimes, medians of three trials. Run A is commit
-`699a1ab`. Run B is the current code, after `exact_pass.py` was split into smaller
-functions, and is the submitted `results/practice.json`.
+`699a1ab`. Run B is after `exact_pass.py` was split into smaller
+functions.
 
 | Trace, metric | Run | Baseline | Optimized | Ablation |
 | --- | --- | --- | --- | --- |
@@ -74,7 +74,7 @@ functions, and is the submitted `results/practice.json`.
 | Pressure, worst gap p95 | B | 383 ms | 221 ms | 408 ms |
 
 Every request was exact in both runs, and so were 12 of 12 random traces.
-`benchmark/verify_exact.py` on the current code: 628 score rows and 23 KV caches compared
+`benchmark/verify_exact.py`: 628 score rows and 23 KV caches compared
 with the reference, 0 bits different.
 
 **What the counters show.** On Burst, the optimized engine needs 59 decode passes and the
@@ -87,3 +87,50 @@ help Burst, and in run B its Pressure gap was worse than the baseline's.
 alternating. Burst first-token p95 was 4498 ms before and 4763 ms after; the Pressure gap was
 229 ms and 210 ms. Single replays ranged from 4303 to 5306 ms and from 162 to 287 ms, so no
 real difference was measurable.
+
+## 6. Prompt reuse (kept) and fewer seats (rejected)
+
+**Ideas.** Copy KV cache chunks that an earlier request already read, and allow fewer than 8
+active requests so that each step is shorter. All versions were raced on one T4, against the
+baseline on that machine. Mean estimated speed points out of 20:
+
+| Version | Public Burst | Public Pressure | Random Burst (6) | Random Pressure (6) |
+| --- | --- | --- | --- | --- |
+| No reuse, 8 seats | 17.2 | 20.0 | 15.5 | 17.3 |
+| **Reuse, 8 seats** | **20.0** | **19.0** | **16.1** | **16.4** |
+| Reuse, 7 seats | 20.0 | 20.0 | 15.2 | 17.6 |
+| Reuse, 6 seats | 20.0 | 20.0 | 14.1 | 18.5 |
+
+Every request was exact in every version.
+
+**Decisions.** Reuse stays: on public Burst it copies 8 of 30 prompt chunks. Fewer seats
+shorten the Pressure gap but make crowded Burst traces wait longer, so 8 seats stay.
+
+**Pressure check.** Reuse looked slightly worse on Pressure, so the two engines were raced
+again on one T4, alternating. Median worst gap:
+
+| Trace | Replays each | No reuse | Reuse |
+| --- | --- | --- | --- |
+| Public | 12 | 210 ms | 227 ms |
+| Random, seed 21 | 12 | 138 ms | 122 ms |
+| Random, seed 25 | 12 | 130 ms | 125 ms |
+| Random, seed 27 | 6 | 240 ms | 237 ms |
+
+On the public trace, single replays ranged from 178 to 275 ms without reuse and from 172 to
+273 ms with it. The difference is noise.
+
+**Limit.** With one or two requests there is little to share, and the engine is only slightly
+faster than the baseline (10.6 to 12.3 points on single-request traces).
+
+## 7. Final run
+
+`results/practice.json`, medians of three trials. 24 of 24 random traces were exact.
+`benchmark/verify_exact.py` compared 628 score rows and 23 KV caches, including 30 copied
+prompt chunks: 0 bits different. A first attempt of this run was cut off before its raw file
+was saved. It was also exact, with 4113 ms (Burst) and 236 ms (Pressure) for the optimized
+engine, against baselines of 8501 ms and 411 ms.
+
+| Metric | Baseline | Optimized | Ablation |
+| --- | --- | --- | --- |
+| Burst, first token p95 | 8514 ms | 3998 ms | 7463 ms |
+| Pressure, worst gap p95 | 403 ms | 212 ms | 421 ms |

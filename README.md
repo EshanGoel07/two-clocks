@@ -3,18 +3,18 @@
 An LLM inference engine for the IICPC Winter AI Hackathon 2026, Track 2 ("Drafts on Two Clocks").
 It serves Qwen2.5-1.5B (FP16) on one NVIDIA T4, for up to 8 active requests.
 
-**In one line:** all writers share one decode pass, and every score and KV cache entry stays bit-identical to running each request alone.
+**In one line:** all writers share one decode pass, prompts that start the same way are read once, and every score and KV cache entry stays bit-identical to running each request alone.
 
 ## Results
 
 | Trace | Variant | Exact | First token p95 | Worst gap p95 | Makespan |
 | --- | --- | --- | --- | --- | --- |
-| Burst | baseline | 100% | 8082 ms | - | 11565 ms |
-| Burst | **optimized** | 100% | **5030 ms** | - | **7067 ms** |
-| Burst | ablation | 100% | 7194 ms | - | 10979 ms |
-| Pressure | baseline | 100% | 12308 ms | 383 ms | 13704 ms |
-| Pressure | **optimized** | 100% | **6990 ms** | **221 ms** | **8250 ms** |
-| Pressure | ablation | 100% | 11824 ms | 408 ms | 13174 ms |
+| Burst | baseline | 100% | 8514 ms | - | 11847 ms |
+| Burst | **optimized** | 100% | **3998 ms** | - | **6166 ms** |
+| Burst | ablation | 100% | 7463 ms | - | 10895 ms |
+| Pressure | baseline | 100% | 12468 ms | 403 ms | 13871 ms |
+| Pressure | **optimized** | 100% | **6798 ms** | **212 ms** | **8181 ms** |
+| Pressure | ablation | 100% | 11314 ms | 421 ms | 12845 ms |
 
 Medians of three runs, from [`results/practice.json`](results/practice.json). Print this table without a GPU: `python benchmark/show_results.py`. Timings vary between Colab machines.
 
@@ -38,7 +38,7 @@ Then **one command reproduces `results/practice.json`**:
 ```mermaid
 flowchart LR
     A[Admit in arrival order<br/>up to 8 active] --> B[Queue one shared decode<br/>1 token per writer]
-    B --> C[Queue one 128-token chunk<br/>for the oldest reader]
+    B --> C[Oldest reader: copy chunks<br/>already read, queue one new]
     C --> D[Collect tokens<br/>and emit]
     D --> A
 ```
@@ -49,9 +49,11 @@ The chunk is queued while the GPU is still busy with the decode, so the GPU does
 
 **Why it is faster.** The GPU work of all writers is queued in one go, with little Python per layer and no waiting between requests. The ablation shows that this sharing, not the leaner code alone, is what reliably helps.
 
-**Cache ownership.** Each request owns one `Notes` object, sized for its prompt and output. It is dropped when the request finishes. Nothing is shared between requests or replays.
+**Prompt reuse.** If an earlier request in the same replay read the same tokens from the start of its prompt, their KV cache entries are copied. Matches are whole 128-token chunks with everything before them equal, so the copy is what the reference would compute.
 
-**Ablation.** `mechanism_on=False` runs one decode pass per request and waits for each answer. Everything else is the same, including the lean pass.
+**Cache ownership.** Each request writes only to its own `Notes` object, sized for its prompt and output. Written positions never change, so others may copy from them. The library of read chunks belongs to one engine object and starts empty for every replay.
+
+**Ablation.** `mechanism_on=False` runs one decode pass per request and waits for each answer. Everything else is the same, including the lean pass and prompt reuse.
 
 **Limit.** The large weights are still read once per writer, so decode time grows with the number of writers.
 
@@ -66,6 +68,7 @@ Read in this order:
 | `submission.py` | What the judge imports: `make_engine` |
 | `twoclocks/engine.py` | The step loop and its ablation |
 | `twoclocks/exact_pass.py` | The shared, bit-exact forward pass and the KV cache |
+| `twoclocks/prompt_library.py` | Prompt reuse: which chunks were read, and copying them |
 | `twoclocks/baseline.py`, `model_ops.py` | The reference engine and its one-request forward pass |
 
 | Folder | Role |
