@@ -1,9 +1,28 @@
 # Two Clocks
 
-An LLM inference engine for the IICPC Winter AI Hackathon 2026, Track 2 ("Drafts on Two Clocks").
-It serves Qwen2.5-1.5B (FP16) on one NVIDIA T4, for up to 8 active requests.
+**An LLM inference engine that serves many people on one GPU, about twice as fast as the baseline, without changing a single token.**
 
-**In one line:** all writers share one decode pass, prompts that start the same way are read once, and every score and KV cache entry stays bit-identical to running each request alone.
+It runs Qwen2.5-1.5B (FP16) on one NVIDIA T4, with up to 8 active requests. Built for Track 2 of the IICPC Winter AI Hackathon 2026 ("Drafts on Two Clocks").
+
+![Burst first token p95: 8,514 ms baseline, 3,998 ms Two Clocks, 7,463 ms with sharing off. Pressure worst gap p95: 403 ms, 212 ms, 421 ms.](docs/results.png)
+
+**[Report (PDF)](report.pdf)** · [Experiment log](docs/experiments.md) · [Raw results](results/practice.json) · [Run it on Colab](colab.ipynb)
+
+## The problem
+
+When many people share one GPU, there are two waits to keep short:
+
+- **First token:** how long a new person waits before anything appears. The *Burst* trace tests this.
+- **Freeze:** the longest gap between two tokens for someone already writing. The *Pressure* trace tests this.
+
+Helping one side makes the other wait. And there is a strict rule: every answer must have exactly the same tokens as when each request runs alone.
+
+## The idea
+
+1. **Share the decode pass.** All writers get their next token from one pass, so each step is shorter and seats free up sooner.
+2. **Read long prompts in chunks.** One 128-token chunk per step, so a long prompt cannot freeze the writers.
+3. **Read a shared start only once.** If two prompts begin with the same tokens, those KV cache chunks are copied.
+4. **Stay exact.** Ordinary batching was faster, but it gave wrong tokens, because the GPU rounds FP16 numbers differently for a group. The operations that cause this run one request at a time. Checked on the T4: 628 score rows and 23 KV caches, **0 bits different**.
 
 ## Results
 
@@ -20,8 +39,10 @@ Medians of three runs, from [`results/practice.json`](results/practice.json). Pr
 
 ## Run it
 
-On a Colab T4 (or open [`colab.ipynb`](colab.ipynb)), install the pinned versions once per runtime:
+On a Colab T4 (or open [`colab.ipynb`](colab.ipynb)), get the code and install the pinned versions once per runtime:
 
+    git clone https://github.com/EshanGoel07/two-clocks.git
+    cd two-clocks
     python benchmark/setup_t4.py
 
 Then **one command reproduces `results/practice.json`**:
@@ -33,7 +54,9 @@ Then **one command reproduces `results/practice.json`**:
 | `python benchmark/verify_exact.py` | Compares scores and KV caches with the reference, bit by bit |
 | `python benchmark/run_stress.py --count 12` | Checks tokens on random traces inside the official limits |
 
-## How one step works
+## How it works
+
+One step of the engine:
 
 ```mermaid
 flowchart LR
